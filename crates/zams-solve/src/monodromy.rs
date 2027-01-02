@@ -491,6 +491,23 @@ fn norm(x: &[f64]) -> f64 {
     x.iter().copied().fold(0., krylov_hypot)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ShootingDirectionStatus {
+    Unverified,
+    VerifiedLarge,
+    CertifiedSmall,
+}
+
+impl ShootingDirectionStatus {
+    pub(super) fn accurate_step(self) -> bool {
+        matches!(self, Self::VerifiedLarge | Self::CertifiedSmall)
+    }
+
+    pub(super) fn certified_small(self) -> bool {
+        matches!(self, Self::CertifiedSmall)
+    }
+}
+
 // Reserve a contiguous basis for each restart width, writing only the
 // directions actually used. All buffers survive subsequent corrections.
 #[derive(Default)]
@@ -775,11 +792,11 @@ impl GmresWorkspace {
         max_restart: usize,
         stall_rtol: f64,
         mut apply: impl FnMut(&[f64], &mut [f64]),
-    ) -> Result<(&[f64], bool)> {
+    ) -> Result<(&[f64], ShootingDirectionStatus)> {
         if !product_roundoff.is_finite() || product_roundoff < 0. {
             self.x.clear();
             self.x.resize(b.len(), 0.);
-            return Ok((&self.x, false));
+            return Ok((&self.x, ShootingDirectionStatus::Unverified));
         }
         self.solve_with_stall_limit(
             b,
@@ -805,7 +822,7 @@ impl GmresWorkspace {
         product_roundoff: f64,
         rtol: f64,
         mut apply: impl FnMut(&[f64], &mut [f64]),
-    ) -> Result<(&[f64], bool)> {
+    ) -> Result<(&[f64], ShootingDirectionStatus)> {
         let target = rtol * norm(b);
         let n = b.len();
         // A nonnormal map can amplify even the rounding hidden in a
@@ -822,7 +839,7 @@ impl GmresWorkspace {
                 apply(&unit, &mut self.product);
                 unit[j] = 0.;
                 if !crate::linear::all_finite(&self.product) {
-                    return Ok((&self.x, false));
+                    return Ok((&self.x, ShootingDirectionStatus::Unverified));
                 }
                 // An exactly empty column of I-Phi is a unit multiplier
                 // in the sampled map, even if the drift misses this mode.
@@ -841,7 +858,7 @@ impl GmresWorkspace {
             // a small candidate. Check the correction the caller would use.
             let candidate = dx.iter().all(|d| d.abs() <= 1.);
             if !crate::linear::all_finite(&dx) || small && !candidate {
-                return Ok((&self.x, false));
+                return Ok((&self.x, ShootingDirectionStatus::Unverified));
             }
             let mut residual = vec![0.; n];
             a.compensated_residual(&dx, b, &mut residual);
@@ -853,14 +870,14 @@ impl GmresWorkspace {
                         break;
                     }
                     let Ok((delta, _)) = factors.solve(&a, &residual) else {
-                        return Ok((&self.x, false));
+                        return Ok((&self.x, ShootingDirectionStatus::Unverified));
                     };
                     if dx.iter().zip(&delta).all(|(&x, &d)| x + d == x) {
                         break;
                     }
                     axpy(&mut dx, 1., &delta);
                     if !dx.iter().all(|d| d.abs() <= 1.) {
-                        return Ok((&self.x, false));
+                        return Ok((&self.x, ShootingDirectionStatus::Unverified));
                     }
                     a.compensated_residual(&dx, b, &mut residual);
                 }
@@ -883,10 +900,15 @@ impl GmresWorkspace {
                 self.x = dx;
                 // A verified large direct step still helps backtracking,
                 // but cannot certify a small correction.
-                return Ok((&self.x, candidate));
+                let status = if candidate {
+                    ShootingDirectionStatus::CertifiedSmall
+                } else {
+                    ShootingDirectionStatus::VerifiedLarge
+                };
+                return Ok((&self.x, status));
             }
         }
-        Ok((&self.x, false))
+        Ok((&self.x, ShootingDirectionStatus::Unverified))
     }
 
     // Only an outer Newton iteration with an independent nonlinear residual
@@ -1326,6 +1348,13 @@ impl ShootingMesh {
                     return Ok(orbit);
                 }
             }
+            // At an exact repeat, use the tightest coordinate tolerance
+            // throughout. Otherwise a clamped OSDI capacitance can amplify
+            // the voltage/current scale ratio by C/h in the sampled map.
+            if sim.circuit.traits().osdi && rhs.iter().all(|&v| v == 0.) {
+                let tightest = scale.iter().copied().fold(f64::INFINITY, f64::min);
+                scale.fill(tightest);
+            }
             for (v, s) in rhs.iter_mut().zip(&scale) {
                 *v /= s;
             }
@@ -1351,7 +1380,7 @@ impl ShootingMesh {
                     }
                 }
             };
-            let (dx, accurate) = krylov.shooting_direction(
+            let (dx, status) = krylov.shooting_direction(
                 &rhs,
                 8. * f64::EPSILON * orbit.steps.len() as f64,
                 NEWTON_RTOL,
@@ -1363,7 +1392,7 @@ impl ShootingMesh {
             // even if a marginal mode prevents proving uniqueness. Check
             // the forcing and every stage independently of the endpoint
             // subtraction. Stability still belongs to the Floquet analysis.
-            if !accurate
+            if !status.certified_small()
                 && rhs.iter().all(|&v| v == 0.)
                 && orbit.initial.iter().all(|&v| v == 0.)
                 && sim.circuit.is_purely_linear_for_lu_reuse()
@@ -1383,7 +1412,7 @@ impl ShootingMesh {
             }
             // Slow modes have arbitrarily small endpoint drift far from the
             // fixed point. Check the scaled state correction on every trial.
-            if accurate && orbit.closure_error <= 1. && dx.iter().all(|v| v.abs() <= 1.) {
+            if status.certified_small() && orbit.closure_error <= 1. {
                 // Near a zero crossing a small correction to a DC-biased
                 // inductor current can become the entire voltage swing a
                 // quarter cycle later. Test the propagated correction at
@@ -1410,7 +1439,7 @@ impl ShootingMesh {
             // Near closure the next correction still tests slow modes below
             // the endpoint roundoff floor.
             let improves = |next: &Self| {
-                accurate && next.closure_error <= 1.
+                status.accurate_step() && next.closure_error <= 1.
                     || next
                         .steps
                         .last()
@@ -3646,7 +3675,7 @@ mod tests {
         // Both smooth and event shooting meet the residual target in one step.
         for (rtol, restart, stall) in [(1e-10, 256, 1e-5), (1e-9, 64, 1e-4)] {
             let mut solver = GmresWorkspace::default();
-            let (dx, accurate) = solver.shooting_direction(
+            let (dx, status) = solver.shooting_direction(
                 b,
                 8. * f64::EPSILON,
                 rtol,
@@ -3660,7 +3689,7 @@ mod tests {
                 },
             )?;
             assert_eq!(dx[0], 0.5);
-            assert!(!accurate);
+            assert!(!status.certified_small());
             assert_eq!(norm(&solver.residual), expected_defect);
         }
         Ok(())
@@ -3674,7 +3703,7 @@ mod tests {
             let mut b = vec![0.; n];
             b[..2].copy_from_slice(&[0.375, 0.5]);
             let mut solver = GmresWorkspace::default();
-            let (_, accurate) =
+            let (_, status) =
                 solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
                     out[..2].copy_from_slice(&v[..2]);
                     out[2] = v[2] - (v[0] - 0.7499999999999999 * v[1]);
@@ -3685,7 +3714,7 @@ mod tests {
                 })?;
             assert_eq!(solver.iterations, 1);
             assert_eq!(norm(&solver.residual), 2_f64.powi(-54));
-            assert!(!accurate, "dimension {n}");
+            assert!(!status.certified_small(), "dimension {n}");
         }
         Ok(())
     }
@@ -3702,7 +3731,7 @@ mod tests {
             let mut b = vec![0.; n];
             b[..2].copy_from_slice(&[0.375, 0.5]);
             let mut solver = GmresWorkspace::default();
-            let (dx, accurate) =
+            let (dx, status) =
                 solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
                     out[..2].copy_from_slice(&v[..2]);
                     out[2] = v[2] - (a * v[0] - c * v[1]);
@@ -3714,7 +3743,7 @@ mod tests {
             assert_eq!(dx, b);
             assert_eq!(solver.iterations, 1);
             assert_eq!(norm(&solver.residual), 0.);
-            assert!(!accurate, "dimension {n}");
+            assert!(!status.certified_small(), "dimension {n}");
         }
         Ok(())
     }
@@ -3736,7 +3765,7 @@ mod tests {
         let mut b = [0.; 254];
         b[..2].copy_from_slice(&[0.375, 0.5]);
         let mut solver = GmresWorkspace::default();
-        let (dx, certified) =
+        let (dx, status) =
             solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
                 out[..2].copy_from_slice(&v[..2]);
                 out[2] = v[2] - (a * v[0] - c * v[1]);
@@ -3751,7 +3780,7 @@ mod tests {
         assert_eq!(dx.iter().map(|d| d.abs()).fold(0., f64::max), 0.5);
         assert_eq!(solver.iterations, 1);
         assert_eq!(norm(&solver.residual), 0.);
-        assert!(!certified);
+        assert!(!status.certified_small());
         Ok(())
     }
 
@@ -3761,7 +3790,7 @@ mod tests {
         // rounds away, or the product underflows before refinement.
         for gain in [2_f64.powi(-55), f64::from_bits(1)] {
             let mut solver = GmresWorkspace::default();
-            let (_, certified) = solver.shooting_direction(
+            let (_, status) = solver.shooting_direction(
                 &[1., 0.5],
                 8. * f64::EPSILON,
                 1e-10,
@@ -3772,7 +3801,7 @@ mod tests {
                     out[1] = v[1];
                 },
             )?;
-            assert!(!certified);
+            assert!(!status.certified_small());
         }
         Ok(())
     }
@@ -3789,7 +3818,7 @@ mod tests {
                 let mut b = vec![0.; n];
                 b[..2].fill(0.5);
                 let mut solver = GmresWorkspace::default();
-                let (dx, certified) = solver.shooting_direction(
+                let (dx, status) = solver.shooting_direction(
                     &b,
                     8. * f64::EPSILON,
                     1e-10,
@@ -3814,9 +3843,22 @@ mod tests {
                     },
                 )?;
                 assert!(dx.iter().all(|d| d.abs() <= 1.));
-                assert!(!certified, "dimension {n}, split {split}");
+                assert!(!status.certified_small(), "dimension {n}, split {split}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_large_shooting_step_is_accurate_only_for_backtracking() -> Result<()> {
+        let mut solver = GmresWorkspace::default();
+        let (dx, status) =
+            solver.shooting_direction(&[0.5], 8. * f64::EPSILON, 1e-10, 32, 1e-5, |v, out| {
+                out[0] = 0.25 * v[0];
+            })?;
+        assert_eq!(dx, &[2.]);
+        assert!(status.accurate_step());
+        assert!(!status.certified_small());
         Ok(())
     }
 
@@ -3826,12 +3868,12 @@ mod tests {
         // first correction stays below one for every admitted matrix.
         for (rhs, expected) in [(0.75, true), (0.9375, false), (2., false)] {
             let mut solver = GmresWorkspace::default();
-            let (dx, certified) =
+            let (dx, status) =
                 solver.shooting_direction(&[rhs], 1. / 16., 1e-10, 32, 1e-5, |v, out| {
                     out.copy_from_slice(v)
                 })?;
             assert_eq!(dx, &[rhs]);
-            assert_eq!(certified, expected);
+            assert_eq!(status.certified_small(), expected);
         }
         Ok(())
     }
@@ -3843,12 +3885,12 @@ mod tests {
         // than the distance to singularity.
         for roundoff in [1. / 64., -1., f64::NAN, f64::INFINITY] {
             let mut solver = GmresWorkspace::default();
-            let (_, certified) =
+            let (_, status) =
                 solver.shooting_direction(&[0.5, 0.], roundoff, 1e-10, 32, 1e-5, |v, out| {
                     out[0] = v[0];
                     out[1] = 128. * v[1];
                 })?;
-            assert!(!certified);
+            assert!(!status.certified_small());
         }
         Ok(())
     }
@@ -3860,13 +3902,13 @@ mod tests {
         for n in [512, 513] {
             let b = vec![0.25; n];
             let mut solver = GmresWorkspace::default();
-            let (_, certified) =
+            let (_, status) =
                 solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
                     for i in 0..n {
                         out[i] = v[i] - 0.5 * v[(i + 1) % n];
                     }
                 })?;
-            assert_eq!(certified, n == 512);
+            assert_eq!(status.certified_small(), n == 512);
         }
         Ok(())
     }
@@ -3878,7 +3920,7 @@ mod tests {
         let mut b = [0.; 513];
         b[0] = 0.5;
         let mut solver = GmresWorkspace::default();
-        let (dx, certified) =
+        let (dx, status) =
             solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
                 for (y, x) in out.iter_mut().zip(v) {
                     *y = 2. * x;
@@ -3886,7 +3928,7 @@ mod tests {
                 out[1] -= v[0];
                 out[0] -= 1e-6 * v[2];
             })?;
-        assert!(certified);
+        assert!(status.certified_small());
         assert_eq!(&dx[..2], &[0.25, 0.125]);
         Ok(())
     }
@@ -3922,7 +3964,7 @@ mod tests {
             exact[i] += gain(i) * exact[i - 1];
         }
         assert_eq!(exact[299], 4096.);
-        let (dx, accurate) =
+        let (dx, status) =
             solver.shooting_direction(&b, 8. * f64::EPSILON, 1e-10, 256, 1e-5, |v, out| {
                 out[0] = v[0];
                 for i in 1..v.len() {
@@ -3930,7 +3972,8 @@ mod tests {
                 }
             })?;
         assert!(dx.iter().all(|v| v.abs() <= 1.));
-        assert!(!accurate);
+        assert!(!status.certified_small());
+        assert!(!status.accurate_step());
         let defect = norm(&solver.residual);
         assert!((1.6e-6..1.7e-6).contains(&defect), "{defect}");
         assert!(defect / norm(&b) < 1e-5);

@@ -442,11 +442,22 @@ fn shoot_grid(
             Err(e) => return Err(e),
         };
         loop {
-            let scale: Vec<_> = x
+            let mut scale: Vec<_> = x
                 .iter()
                 .zip(trial.endpoint.iter())
                 .map(|(a, b)| cfg.atol + cfg.rtol * a.abs().max(b.abs()))
                 .collect();
+            // A ddt argument can be a charge many orders of magnitude
+            // smaller than the voltage it controls. Tighten its absolute
+            // scale before assembling I - Phi in these coordinates.
+            if trial.orbit.closure_error <= 1. {
+                for (_, j) in sim.circuit.derivative_rows() {
+                    let atol = sim.circuit.interpolation_atol(j, cfg.atol);
+                    if atol > 0. && atol < cfg.atol {
+                        scale[j] = atol + cfg.rtol * x[j].abs().max(trial.endpoint[j].abs());
+                    }
+                }
+            }
             let rhs: Vec<_> = x
                 .iter()
                 .zip(trial.endpoint.iter())
@@ -456,27 +467,39 @@ fn shoot_grid(
             // Stiff switch ratios can stall a fresh tangent product at roundoff.
             // As in HB, allow an inexact direction only after a four-decade
             // reduction. Replay still checks the path and componentwise closure.
-            let (dx, accurate) = krylov.shooting_direction(
-                &rhs,
-                8. * f64::EPSILON * trial.orbit.tape.step_count() as f64,
-                1e-9,
-                64,
-                1e-4,
-                |v, out| {
-                    for ((y, v), s) in out.iter_mut().zip(v).zip(&scale) {
-                        *y = v * s
-                    }
-                    match trial.map.apply(out) {
-                        Ok(m) => {
-                            for (((y, v), p), s) in out.iter_mut().zip(v).zip(m).zip(&scale) {
-                                *y = v - p / s
-                            }
+            let roundoff = 8. * f64::EPSILON * trial.orbit.tape.step_count() as f64;
+            let direction = krylov.shooting_direction(&rhs, roundoff, 1e-9, 64, 1e-4, |v, out| {
+                for ((y, v), s) in out.iter_mut().zip(v).zip(&scale) {
+                    *y = v * s
+                }
+                match trial.map.apply(out) {
+                    Ok(m) => {
+                        for (((y, v), p), s) in out.iter_mut().zip(v).zip(m).zip(&scale) {
+                            *y = v - p / s
                         }
-                        Err(_) => out.fill(f64::NAN),
                     }
-                },
-            )?;
-            if accurate
+                    Err(_) => out.fill(f64::NAN),
+                }
+            });
+            // An unexcited neutral mode can leave zero drift without a
+            // certified inverse. Report the measured multiplier without
+            // accepting the orbit, even if its column cancelled exactly.
+            if x == trial.endpoint
+                && match &direction {
+                    Ok((_, status)) => !status.certified_small(),
+                    Err(e) => matches!(e, crate::api::AmsError::FloquetUnresolved(_)),
+                }
+            {
+                let (values, _) = trial.map.event_multipliers()?;
+                if let Some(v) = values
+                    .into_iter()
+                    .find(|v| (v.re - 1.).hypot(v.im) <= roundoff)
+                {
+                    return Err(CellError::Undecidable(v, roundoff));
+                }
+            }
+            let (dx, status) = direction?;
+            if status.certified_small()
                 && trial.orbit.closure_error <= 1.
                 && trial.small_correction(dx, &scale, cfg)?
             {
@@ -524,7 +547,7 @@ fn shoot_grid(
                 match replay(next.clone(), Some(trial.orbit.path())) {
                     Ok(t)
                         if t.closed
-                            && (accurate && t.orbit.closure_error <= 1.
+                            && (status.accurate_step() && t.orbit.closure_error <= 1.
                                 || next.iter().zip(t.endpoint.iter()).zip(&scale).all(
                                     |((a, b), s)| (a - b).abs() / s < trial.orbit.closure_error,
                                 )) =>
