@@ -10267,8 +10267,12 @@ fn wave_import_validates_full_metadata_lines_and_inline_properties() {
     };
     let raw = b"\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 1\nVariables:\n0 time time\n1 v(a) voltage\nValues:\n0 0\n1\n";
     check(&[b"Title: amplifier \xb5F", raw], 0);
+    check(&[b"Title: test\r\nCommand: good\r", raw], 0);
+    check(&[b"Title: bad\rtext", raw], 3);
+    check(&[b"Title: test\nCommand: bad\rtext", raw], 3);
     for title in [
         b"amplifier\x00\xb5F".as_slice(),
+        b"bad\r\r",
         b"test\x1b\xff",
         b"\xff\xfe\x00",
         b"bad\x7f",
@@ -10296,6 +10300,8 @@ fn wave_import_validates_full_metadata_lines_and_inline_properties() {
     check(&[start, ty, b" PROP(\n\"units\" \"\xb5V\"\n)", body], 0);
     for prop in [
         b" PROP(\"units\" \"bad\x1b\xff\")".as_slice(),
+        br#" PROP("units" "bad\u000aV")"#,
+        br#" PROP("units" "bad\u000dV")"#,
         b" PROP(\n\"units\" \"bad\x00\xb5\"\n)",
         b" PROP(\"units\")",
         b" PROP(\n\"units\" \"V\" junk\n)",
@@ -10364,8 +10370,15 @@ print v(o)
 .endc
 ";
     fs::write(f.0.join("active.sp"), "r1 in o 3k\n").unwrap();
+    let parameters = deck.replace(
+        "v1 (in 0) vsource dc=2\nsimulator lang=spice",
+        "parameters supply=2\nsimulator lang=spice\nv1 in 0 {supply}",
+    );
     for variant in [
         deck.to_owned(),
+        parameters.replace("r1 in o 3k", ".temp 25\nr1 in o 3k"),
+        parameters.replace("r1 in o 3k", ".include active.sp\n.meas tran peak max v(o)"),
+        parameters,
         deck.replace("r1 in o 3k", ".temp 25\nr1 in o 3k"),
         deck.replace("r1 in o 3k", ".include active.sp"),
     ] {
@@ -10385,6 +10398,35 @@ print v(o)
     let rejected = f.run(&["conditional.scs"]);
     assert_eq!(rejected.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("cannot reselect"));
+}
+
+#[test]
+fn mixed_control_reset_rejects_swapped_deck_and_control_transients() {
+    let f = Fixture::new();
+    let deck = "simulator lang=spectre
+v1 (in 0) vsource dc=2
+simulator lang=spice
+r1 in 0 1k
+.param sel=0
+.if (sel==0)
+.tran 1n 2n
+.endif
+.control
+alterparam sel=1
+reset
+tran 1n 4n
+.endc
+.if (sel==1)
+.tran 1n 6n
+.endif
+";
+    fs::write(f.0.join("schedule.scs"), deck).unwrap();
+    let rejected = f.run(&["schedule.scs"]);
+    assert_eq!(rejected.status.code(), Some(3), "{rejected:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("changes the analysis schedule"),
+        "{rejected:?}"
+    );
 }
 
 #[test]

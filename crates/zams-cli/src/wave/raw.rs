@@ -315,17 +315,20 @@ pub(super) fn metadata(bytes: &[u8]) -> Result<Cow<'_, str>> {
 }
 
 pub(super) fn check_metadata(text: &str) -> Result<()> {
-    if text
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-    {
+    if text.chars().any(|c| c.is_control() && c != '\t') {
         return Err("control character in waveform metadata".into());
     }
     Ok(())
 }
 
-// trim_ascii also discards form feeds, which are invalid in metadata.
+// Consume one record delimiter before trimming horizontal whitespace.
+// trim_ascii would also discard extra carriage returns and form feeds.
 pub(super) fn trim_line(bytes: &[u8]) -> Result<&[u8]> {
+    let bytes = bytes.strip_suffix(b"\n").ok_or("truncated waveform line")?;
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.contains(&b'\r') {
+        return Err("embedded carriage return in waveform line".into());
+    }
     if bytes.contains(&0x0c) {
         return Err("form feed in waveform line".into());
     }

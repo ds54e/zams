@@ -211,7 +211,7 @@ pub struct Cards {
     pub(crate) spectre: Vec<crate::spectre::Template>,
     pub(crate) spectre_batch: Vec<crate::spectre::BatchAnalysis>,
     pub(crate) spectre_templates: Vec<Cards>,
-    pub(crate) batch_source: Option<Box<crate::spectre::BatchSource>>,
+    pub(crate) batch_source: Option<Arc<crate::spectre::BatchSource>>,
     // Native elaboration keeps the first card of each literal run here.
     // Its source location identifies the remaining borrowed physical lines.
     pub lines: Vec<SpiceLine>,

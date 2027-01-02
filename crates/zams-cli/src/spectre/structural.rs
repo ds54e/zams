@@ -397,7 +397,7 @@ impl Source<'_> {
                 &lines,
                 cards,
                 epoch.is_none(),
-                |analysis, selected, batch, point| {
+                |analysis, _, selected, batch, point| {
                     bound.compile_grid(selected, selection.as_ref(), Some(analysis), batch, point)
                 },
             )?;
@@ -1164,7 +1164,7 @@ impl Epoch<'_> {
                         }
                         (_, Some(a)) => {
                             let lowering = super::Lowering::selected(&lines, group.map(|(_, g)| g));
-                            (a.reselect(lowering)?, lowering)
+                            (a.reselect(lowering, |_| true)?, lowering)
                         }
                         (_, None) => (lines, batch),
                     };

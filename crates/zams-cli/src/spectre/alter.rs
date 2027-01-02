@@ -256,10 +256,14 @@ pub(super) struct BatchAnalysis {
 }
 
 impl BatchAnalysis {
-    pub(super) fn reselect(self, source: super::Lowering<'_>) -> Result<Vec<Line>> {
+    pub(super) fn reselect(
+        self,
+        source: super::Lowering<'_>,
+        same_command: impl FnOnce(&SourceLine) -> bool,
+    ) -> Result<Vec<Line>> {
         let (_, origin, selected) = batch_analyses(source.schedule().unwrap_or(source.guarded))?
             .nth(self.ordinal)
-            .filter(|(analysis, _, _)| *analysis == self)
+            .filter(|(analysis, origin, _)| *analysis == self && same_command(origin))
             .ok_or("structural condition changes the analysis schedule")?;
         if source.replay_sweep(&selected) {
             source.guarded_sweep(self, origin, &selected)

@@ -953,6 +953,8 @@ pub(crate) struct BatchSource {
 // unselected epoch across analyses, retaining each run's original slots.
 struct GuardedAnalysis {
     lines: std::sync::Arc<[input::Line]>,
+    commands: std::sync::Arc<BTreeSet<crate::cards::IncludeSite>>,
+    command: Option<crate::cards::IncludeSite>,
     analysis: alter::BatchAnalysis,
     runs: Vec<(usize, Option<BatchSelection>)>,
 }
@@ -1438,18 +1440,31 @@ impl Template {
             && lines
                 .iter()
                 .any(|line| line.spice && split(&line.text).0.eq_ignore_ascii_case(".if")))
-        .then(|| std::sync::Arc::<[input::Line]>::from(lines));
+        .then(|| {
+            let commands = cards
+                .control
+                .program
+                .iter()
+                .map(|(origin, _)| (origin.file.clone(), origin.line))
+                .collect::<BTreeSet<_>>();
+            (
+                std::sync::Arc::<[input::Line]>::from(lines),
+                std::sync::Arc::new(commands),
+            )
+        });
         Self::batch_analyses(
             lines,
             cards,
             epoch.is_none(),
-            |analysis, selected, source, point| {
+            |analysis, origin, selected, source, point| {
                 point.batch_source = vm_edits.then(|| {
-                    Box::new(BatchSource {
+                    std::sync::Arc::new(BatchSource {
                         lines: selected.clone(),
                         dir: dir.into(),
-                        guarded: guarded.as_ref().map(|lines| GuardedAnalysis {
+                        guarded: guarded.as_ref().map(|(lines, commands)| GuardedAnalysis {
                             lines: lines.clone(),
+                            commands: commands.clone(),
+                            command: commands.get(&(origin.file.clone(), origin.line)).cloned(),
                             analysis,
                             runs: source
                                 .group
@@ -1492,6 +1507,7 @@ impl Template {
         implicit_op: bool,
         mut compile: impl FnMut(
             alter::BatchAnalysis,
+            &SourceLine,
             Vec<input::Line>,
             Lowering<'_>,
             &mut crate::cards::Cards,
@@ -1534,7 +1550,7 @@ impl Template {
                 }
                 let mut point = Self::batch_point(cards, Some(analysis.kind.into()));
                 point.control = std::mem::take(&mut cards.control);
-                let compiled = compile(analysis, selected, source, &mut point);
+                let compiled = compile(analysis, origin, selected, source, &mut point);
                 cards.control = std::mem::take(&mut point.control);
                 compiled?;
                 // Only lowering knows whether a bare dc inside a sweep became
@@ -1641,6 +1657,7 @@ impl Template {
             lines.push(input::Line::directive(line.text.clone(), origin));
         }
         let mut point = Self::batch_point(cards, cards.analysis.clone());
+        point.batch_source.clone_from(&cards.batch_source);
         let groups;
         let (source, mut selected) = if let Some(guarded) = guarded {
             groups = sampling::batch_groups(&lines, &mut point, sampling::Mode::Batch)?;
@@ -1657,7 +1674,13 @@ impl Template {
                 )
             };
             let source = Lowering::selected(&lines, group);
-            (source, guarded.analysis.reselect(source)?)
+            // Deck cards can move between arms, but the VM dispatches each
+            // explicit .control command by its original source location.
+            let selected = guarded.analysis.reselect(source, |origin| {
+                guarded.commands.get(&(origin.file.clone(), origin.line))
+                    == guarded.command.as_ref()
+            })?;
+            (source, selected)
         } else {
             (Lowering::default(), lines)
         };
@@ -2003,10 +2026,20 @@ impl Template {
                         || cmd.eq_ignore_ascii_case(".meas")
                         || cmd.eq_ignore_ascii_case(".measure"))
             });
+        // Keep the mixed template on both initial selection and reset. The
+        // selected SPICE cards alone lose native parameters and inactive arms.
+        let replay_batch = cards.batch_source.as_ref().is_some_and(|input| {
+            input.guarded.is_some()
+                || input
+                    .lines
+                    .iter()
+                    .any(|l| !l.spice && is_parameters(&l.text))
+        });
         // A structural arm can leave just parameters and SPICE cards. Keep
         // its Spectre layout so a process draw can select a different arm.
         if dc.is_none()
             && epoch.is_none()
+            && !replay_batch
             && !(structural
                 && (cards.statistics.is_some()
                     || lines.iter().any(|l| {
