@@ -421,7 +421,7 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(./target/debug/zams --version)" = "zams 0.82.0"
+          test "$(./target/debug/zams --version)" = "zams 0.83.0"
           rc=0
           cargo test --offline --locked --no-fail-fast -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact || rc=$?
           XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --offline --locked --no-fail-fast -p zams-cli --test v013_cross_backend_parity || rc=$?
