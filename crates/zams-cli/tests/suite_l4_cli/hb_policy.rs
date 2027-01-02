@@ -238,7 +238,12 @@ B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
     // Gnull carries zero current even under perturbation. Its two large
     // Jacobian entries must cancel before scaling the omitted sidebands.
     let copy = with_card(&fifth, "Ecopy copy 0 out 0 1\nGnull out 0 out copy 2");
-    for deck in [&fifth, &copy] {
+    // The same cancellation can span the behavioral and linear stamps.
+    let split = with_card(
+        &fifth.replace("I=", "I=4*v(out)+"),
+        "Ecopy copy 0 out 0 1\nGnull out 0 copy 0 4",
+    );
+    for deck in [&fifth, &copy, &split] {
         let err = refusal(deck, &[&args[..], &["1"]].concat(), 4);
         assert!(
             err.contains("harmonic order") && err.contains("harmonic 4"),
@@ -253,6 +258,32 @@ B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
 fn a_sub_ulp_current_drive_cannot_hide_a_comparator_transition() {
     let err = refusal(
         COMPARATOR,
+        &[
+            "hb",
+            "--fund",
+            "1meg",
+            "--harmonics",
+            "3",
+            "--probe",
+            "v(out)",
+        ],
+        4,
+    );
+    assert!(err.contains("retained AC rounds"), "{err}");
+}
+
+#[test]
+fn a_sub_ulp_mixer_output_cannot_hide_a_comparator_transition() {
+    let deck = "Comparator driven at twice the pump frequency
+Vpump p 0 SIN(0 1 1meg)
+Ibias 0 input DC 1
+Rin input 0 1
+Bmix 0 input I=5e-19*(2*v(p)*v(p)-1)
+Bcmp 0 out I=if(v(input)>1,1,0)
+Rout out 0 1
+.end";
+    let err = refusal(
+        deck,
         &[
             "hb",
             "--fund",

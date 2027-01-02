@@ -385,20 +385,15 @@ impl Tangent {
         let k = x.len() - 1;
         let states = synthesize(&shifted_harmonics(x, self.shift), self.check.len());
         let omega = self.system.omega;
-        let r = tangent_product(&states, &self.check, states.len() / 2, omega);
-        // Outside K there is no applied drive or linear wave stamp. Use the
-        // row's flow and displacement currents to scale its unforced residual.
-        for row in 0..x[0].len() {
-            let mut scale = 0_f64;
-            for (v, (g, c)) in states.iter().zip(&self.check) {
-                let magnitude = |m: &Matrix| {
-                    m.row(row)
-                        .iter()
-                        .map(|&(j, gain)| (gain * v[j]).abs())
-                        .sum::<f64>()
-                };
-                scale = scale.max(magnitude(g) + omega * k as f64 * magnitude(c));
-            }
+        let mut scale = self.system.workers[0].port_current_scale(x);
+        let (flow, charge): (Vec<_>, Vec<_>) = states
+            .iter()
+            .zip(&self.check)
+            .map(|(v, jac)| hot_tail_sample(jac, &self.check[0], v, x, omega, &mut scale))
+            .unzip();
+        let r = balance(&flow, &charge, states.len() / 2, omega);
+        // Outside K there is no applied drive or linear wave stamp.
+        for (row, scale) in scale.into_iter().enumerate() {
             for (h, block) in r.iter().enumerate().skip(k + 1) {
                 if !block[row].is_finite() || !scale.is_finite() || block[row].abs() > 1e-8 * scale
                 {
@@ -411,6 +406,26 @@ impl Tangent {
 }
 
 impl Circuit {
+    // At an unforced port the device can balance the termination exactly.
+    // Use the differential port current as a reference, independent of how
+    // the rest of the circuit splits its linear and nonlinear stamps.
+    fn port_current_scale(&self, dx: &[Vec<Z>]) -> Vec<f64> {
+        let mut scale = vec![0_f64; self.core.init.len()];
+        for port in &self.core.rf_ports {
+            let current = |band: &[Z]| {
+                let v = |pin: crate::Node| band.get(pin.0).copied().unwrap_or_default();
+                (v(port.p) - v(port.n)).abs() / port.z0
+            };
+            let peak = current(&dx[0]) + 2. * dx[1..].iter().map(|b| current(b)).sum::<f64>();
+            for pin in [port.p, port.n] {
+                if let Some(s) = scale.get_mut(self.residual_row(pin).0) {
+                    *s = s.max(peak);
+                }
+            }
+        }
+        scale
+    }
+
     /// Check the omitted KCL spectrum of a central difference of two HB
     /// states driven by opposite incident wave increments of size `step`.
     pub fn check_hb_hot_difference(
@@ -456,29 +471,17 @@ impl Circuit {
         for n in [verification_size(base, fine), verification_count(base)] {
             let states = synthesize(&pump.harmonics, n);
             let delta = synthesize(&dx, n);
-            let mut scale = vec![0_f64; self.core.init.len()];
+            let mut scale = self.port_current_scale(&dx);
             let mut flow = Vec::with_capacity(n);
             let mut charge = Vec::with_capacity(n);
+            let mut fixed = None;
             for (state, v) in states.iter().zip(&delta) {
                 if state.iter().chain(v).any(|x| !x.is_finite()) {
                     return Err(error("non-finite Hot-S phase state"));
                 }
-                let (g, c) = local.transient_jacobians(0., state)?;
-                let mut f = g.product(v);
-                let mut q = c.product(v);
-                // In an unforced row the device can balance the entire
-                // linear response. Keep that net linear current as a scale
-                // but remove it from the FFT since it cannot mix above K.
-                for (row, bound) in scale.iter_mut().enumerate() {
-                    let linear_f = local.core.g.boundary_product(row, v);
-                    let linear_q = local.core.q.lin.boundary_product(row, v);
-                    f[row] -= linear_f;
-                    q[row] -= linear_q;
-                    let norm = |m: &Matrix| hot_row_bound(m.row(row), &dx);
-                    *bound = bound
-                        .max(linear_f.abs() + omega * k as f64 * linear_q.abs())
-                        .max(norm(&g) + omega * k as f64 * norm(&c));
-                }
+                let jac = local.transient_jacobians(0., state)?;
+                let reference = fixed.get_or_insert_with(|| jac.clone());
+                let (f, q) = hot_tail_sample(&jac, reference, v, &dx, omega, &mut scale);
                 flow.push(f);
                 charge.push(q);
             }
@@ -496,6 +499,29 @@ impl Circuit {
         }
         Ok(())
     }
+}
+
+// A frozen Jacobian maps the perturbation entirely into retained bands.
+// Subtract its product before the FFT so balanced constant rows have an
+// exact zero tail. Only the complete signed response sets the tolerance.
+fn hot_tail_sample(
+    (g, c): &Jacobian,
+    (g0, c0): &Jacobian,
+    v: &[f64],
+    dx: &[Vec<Z>],
+    omega: f64,
+    scale: &mut [f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let mut f = g.product(v);
+    let mut q = c.product(v);
+    let max_rate = omega * (dx.len() - 1) as f64;
+    for (row, bound) in scale.iter_mut().enumerate() {
+        f[row] -= g0.boundary_product(row, v);
+        q[row] -= c0.boundary_product(row, v);
+        *bound =
+            bound.max(hot_row_bound(g.row(row), dx) + max_rate * hot_row_bound(c.row(row), dx));
+    }
+    (f, q)
 }
 
 // At a fixed pump phase, collapse the signed row for each perturbation

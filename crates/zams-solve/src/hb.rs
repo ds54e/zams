@@ -871,8 +871,10 @@ mod policy {
             bands: impl Iterator<Item = (f64, &'a [Z])>,
             driven: impl Fn(usize) -> bool,
         ) -> Result<bool> {
-            // This estimate is for a continuous MOS gate law. In particular,
-            // a comparator can have zero derivatives on both sides of a jump.
+            // A filtered MOS gate or a cut-off BJT collector can see
+            // sub-ulp ripple from an active device. Restrict the estimate
+            // to continuous laws: a comparator can have zero derivatives
+            // on both sides of a jump.
             let pin = crate::Node(input);
             if self.hb_ideally_driven(input, driven)
                 || self.core.layouts.iter().any(|l| l.rows().contains(&input))
@@ -883,6 +885,12 @@ mod policy {
                             .mos1_group
                             .binary_search_by_key(&i, |&(id, _)| id)
                             .is_err()
+                        && !(d.0.nodes()[0] == pin
+                            && self
+                                .core
+                                .bjts
+                                .iter()
+                                .any(|bjt| std::ptr::addr_eq(d.0.as_ref(), bjt.as_ref())))
                 })
             {
                 return Ok(false);
@@ -2256,6 +2264,12 @@ impl DrivenSystem {
         }
         let limit = f64::EPSILON * x[0][j].re.abs();
         let rails = self.dc_rails();
+        // A time-invariant mixer can transfer AC even with zero gain at
+        // the bias point. Follow structural flow and charge dependencies
+        // from each stamped row back to its controls.
+        let mut flow = super::ContactStencils::new(&c.core, &c.switches, &c.drivers)
+            .flow_pattern(&c.core, None);
+        c.core.stamp_device_flow_pattern(&mut flow);
         let mut seen = vec![false; c.core.g.dim()];
         let mut pending = vec![j];
         seen[j] = true;
@@ -2280,8 +2294,8 @@ impl DrivenSystem {
             if rails.contains(&i) {
                 continue;
             }
-            for &(col, value) in c.core.g.row(i).iter().chain(c.core.q.lin.row(i)) {
-                if value != 0. && !seen[col] {
+            for &(col, _) in flow.row(i).iter().chain(c.core.q.pat.row(i)) {
+                if !seen[col] {
                     seen[col] = true;
                     pending.push(col);
                 }
@@ -2707,6 +2721,7 @@ impl System {
     }
 }
 
+#[cfg(test)]
 fn tangent_product(
     states: &[Vec<f64>],
     jacobians: &[Jacobian],
