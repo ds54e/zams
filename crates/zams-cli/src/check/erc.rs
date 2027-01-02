@@ -180,8 +180,13 @@ impl Report {
         complete: bool,
     ) {
         let (duration, tail) = two_diff(end, start);
-        // Each interpolated crossing is rounded to a representable time.
-        let roundoff = ((end.next_up() - end) + (start.next_up() - start)) * 0.5;
+        // A jump crosses both thresholds at one instant. Only distinct
+        // crossing times have independent rounding errors.
+        let roundoff = if start == end {
+            0.
+        } else {
+            ((end.next_up() - end) + (start.next_up() - start)) * 0.5
+        };
         if (duration - bounds[1]) + tail > roundoff
             || complete && (bounds[0] - duration) - tail > roundoff
         {

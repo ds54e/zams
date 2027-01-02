@@ -516,6 +516,61 @@ R1 out 0 1k"#;
 }
 
 #[test]
+fn rpc_selected_temperature_cards_update_later_guards() {
+    for (card, guard) in [
+        (".temp 125", "temper>100"),
+        (".options temp=125", "temper>100"),
+        (".temp 125\n.option temp=25", "temp>100"),
+    ] {
+        let deck = format!(
+            ".if 1
+{card}
+.else
+.temp 25
+.endif
+.if ({guard})
+V1 out 0 1
+.else
+V1 out 0 0
+.endif
+R1 out 0 1k"
+        );
+        check_guard_output(
+            &deck,
+            &[("{}", 1.), (r#"{"temp":25}"#, 0.), (r#"{"temper":25}"#, 0.)],
+        );
+    }
+}
+
+#[test]
+fn rpc_params_and_param_share_guard_precedence() {
+    let deck = r#".param gain=0
+.params mode=1
+.if (mode)
+.PARAMS gain=2
+.endif
+.if (gain==2)
+.param selected=1
+.else
+.param selected=0
+.endif
+.param gain=3
+.if (selected && gain==3)
+V1 out 0 1
+.else
+V1 out 0 0
+.endif
+R1 out 0 1k"#;
+    check_guard_output(deck, &[("{}", 1.), (r#"{"mode":0}"#, 0.)]);
+}
+
+#[test]
+fn rpc_expands_forward_sine_function_before_waveform_normalization() {
+    let deck = "V1 out 0 DC sine(2,3)\nR1 out 0 1k\n.func sine(a,b) {a+b}";
+    check_guard_output(deck, &[("{}", 5.)]);
+}
+
+#[test]
 fn rpc_distinguishes_unsupported_devices_from_invalid_cards() {
     let (mut child, mut client) = start(&[]);
     client.call(1, "session.open", "");

@@ -475,7 +475,8 @@ fn bindings(values: &Values) -> Vec<(&str, f64)> {
 // Select a single inline circuit without resolving files or evaluating
 // device expressions. Keep the symbolic cards for sensitivities and edits.
 fn select_cards(lines: &[SpiceLine], overrides: &Values) -> Result<Vec<SpiceLine>> {
-    let mut defs = front::root_parameters(lines).map_err(bad_deck)?;
+    let (mut defs, mut temperature) = front::root_parameters(lines).map_err(bad_deck)?;
+    let temperature_overridden = overrides.contains_key("temp") || overrides.contains_key("temper");
     // Both override spellings set the ambient temperature. A declared
     // parameter named temp keeps its own binding, as in the template.
     defs.entry("temp".into()).or_insert_with(|| "temper".into());
@@ -534,7 +535,18 @@ fn select_cards(lines: &[SpiceLine], overrides: &Values) -> Result<Vec<SpiceLine
                     } else if !shadowed.contains(&name) {
                         continue;
                     }
-                    defs.insert(name, rhs);
+                    if name != "temper" || temperature.declare_temper(&rhs) {
+                        defs.insert(name, rhs);
+                    }
+                }
+            } else if at_root
+                && !temperature_overridden
+                && matches!(cmd.as_ref(), ".temp" | ".option" | ".options")
+            {
+                if let Some(temp) = front::operating_temperature(&cmd, args)
+                    .map_err(|e| bad_deck(front::located(line, e)))?
+                {
+                    temperature.bind(&mut defs, &cmd, temp, false);
                 }
             }
             selected.push(line.clone());
@@ -609,14 +621,15 @@ impl Deck {
             });
         }
         // Filter after folding so a continued output cannot modify a device.
+        let mut functions = false;
         lines.retain(|line| {
             let cmd = cards::split(&line.text).0;
+            functions |= cmd.eq_ignore_ascii_case(".func");
             !matches!(
                 cards::lowercase(cmd).as_ref(),
                 ".title" | ".print" | ".save" | ".probe"
             ) && !cards::study_output(line)
         });
-        let mut functions = false;
         let mut conditional = false;
         for line in &mut lines {
             let (cmd, args) = cards::split(&line.text);
@@ -626,16 +639,25 @@ impl Deck {
             {
                 return Err(unsupported(front::located(line, SPICE_ONLY)));
             }
-            functions |= cmd.eq_ignore_ascii_case(".func");
             conditional |= matches!(
                 cards::lowercase(cmd).as_ref(),
                 ".if" | ".elseif" | ".else" | ".endif"
             );
-            cards::normalize_spice_header(&mut line.text);
+            if cmd.eq_ignore_ascii_case(".params") {
+                line.text = format!(".param {args}");
+            }
+            if !functions || !front::possible_sine_function(&line.text) {
+                cards::normalize_spice_header(&mut line.text);
+            }
         }
         if functions {
             front::expand_card_functions(&mut lines, None).map_err(bad_deck)?;
-            lines.retain(|line| !line.text.is_empty());
+            lines.retain_mut(|line| {
+                if front::possible_sine_function(&line.text) {
+                    front::normalize_sine_source(&mut line.text);
+                }
+                !line.text.is_empty()
+            });
         }
         let nominal = Values::new();
         if conditional {

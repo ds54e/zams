@@ -158,6 +158,14 @@ fn check_discarded_waveform(
     Ok(())
 }
 
+// Multi-argument .func calls use commas. Preserve such calls until
+// expansion can resolve the name in the source's lexical scope.
+pub(crate) fn possible_sine_function(card: &str) -> bool {
+    card.starts_with(['v', 'V', 'i', 'I'])
+        && card.contains(',')
+        && super::function_calls(card).any(|s| s.eq_ignore_ascii_case("sine"))
+}
+
 // Canonicalize only the selected source clause. Leave pins, parameters
 // and scalar calls alone. Active cards get full diagnostics on elaboration.
 pub(crate) fn normalize_sine_source(card: &mut String) -> bool {

@@ -11408,6 +11408,25 @@ R1 out 0 1k
 }
 
 #[test]
+fn dc_sine_function_preserves_scalar_value() {
+    let f = Fixture::new();
+    let deck = "* scalar source
+.func sine(a,b) {a+b}
+V1 out 0 DC sine(2,3)
+R1 out 0 1k
+.tran 1n 2n
+.end";
+    fs::write(f.0.join("sine.sp"), deck).unwrap();
+    let csv = f.success(&["sim", "--netlist", "sine.sp", "--probe", "v(out)"]);
+    let values: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .map(|row| row.split_once(',').unwrap().1.parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(values, [5., 5.]);
+}
+
+#[test]
 fn ltspice_sine_matches_sin_after_bare_dc() {
     let f = Fixture::new();
     let simulate = |wave: &str| {
@@ -11487,6 +11506,13 @@ r1 in 0 1k
     check(ramp, "slew", &["--slew-min", "2n", "--slew-max", "2n"], 0);
     check(ramp, "slew", &["--slew-min", "2.0000001n"], 1);
     check(ramp, "slew", &["--slew-max", "1.9999999n"], 1);
+    let jump = "instantaneous edge
+V1 in 0 PWL(0 0 10 0 10 1 11 1)
+R1 in 0 1k
+.tran 1 11
+.end";
+    check(jump, "slew", &["--t-min", "1", "--slew-min", "0"], 0);
+    check(jump, "slew", &["--t-min", "1", "--slew-min", "1f"], 1);
 }
 
 #[test]

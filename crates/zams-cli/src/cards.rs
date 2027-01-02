@@ -1250,6 +1250,12 @@ fn check_card_fields(cmd: &str, args: &str) -> Result<()> {
 }
 
 fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
+    // A forward declaration or a selected include can supply .func sine.
+    let defer_sine = cards
+        .lines
+        .iter()
+        .any(|l| crate::front::possible_sine_function(&l.text))
+        && (cards.include_paths.is_some() || cards.has_deferred_cards());
     let mut depth = SpiceDepth::default();
     let mut conditions = crate::front::MixedConditions::default();
     let mut deferred = BTreeMap::new();
@@ -1319,7 +1325,9 @@ fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
             }
         }
         crate::front::analysis_cards::compat_options(line)?;
-        normalize_spice_header(&mut line.text);
+        if !defer_sine || !crate::front::possible_sine_function(&line.text) {
+            normalize_spice_header(&mut line.text);
+        }
         normalize_dc_voltage_unit(&mut line.text);
     }
     if !deferred.is_empty() {

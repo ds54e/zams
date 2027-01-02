@@ -61,7 +61,8 @@ use crate::spectre::{
 };
 pub(crate) use sources::{
     has_pattern, is_voltage_port, normalize_sine_source, positional_waveform,
-    prefix as source_prefix, split_voltage_port, voltage_port_option, Sources,
+    possible_sine_function, prefix as source_prefix, split_voltage_port, voltage_port_option,
+    Sources,
 };
 pub(crate) use statistics::{sample_hierarchy, sampled_overrides};
 pub(crate) use subcircuits::{
@@ -5929,7 +5930,7 @@ pub(super) fn operating_temperature(cmd: &str, args: &str) -> Result<Option<Stri
 }
 
 #[derive(Clone)]
-struct SpiceTemperature {
+pub(super) struct SpiceTemperature {
     declared: Option<String>,
     fallback: f64,
     card_binds_temper: bool,
@@ -5959,7 +5960,20 @@ impl SpiceTemperature {
         state
     }
 
-    fn bind(&mut self, defs: &mut Defs, cmd: &str, expr: String, expose_temp: bool) -> bool {
+    // Keep the declaration for direct references without replacing a
+    // temperature card that already supplies the value for guards.
+    pub(super) fn declare_temper(&mut self, expr: &str) -> bool {
+        self.declared = Some(expr.to_owned());
+        !self.card_binds_temper
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        defs: &mut Defs,
+        cmd: &str,
+        expr: String,
+        expose_temp: bool,
+    ) -> bool {
         let scalar = cmd.eq_ignore_ascii_case(".temp");
         if self.explicit && !scalar {
             return false;
@@ -6297,10 +6311,10 @@ fn indexed_assignments<T>(
 }
 
 // Hoist unconditional root defaults for inline conditional selection.
-pub(super) fn root_parameters(lines: &[SpiceLine]) -> Result<Defs> {
+pub(super) fn root_parameters(lines: &[SpiceLine]) -> Result<(Defs, SpiceTemperature)> {
     let root = Block::read(&mut lines.iter(), None)?;
     let plan = GridPlan::from_lines(&root.params.defs, root.grid_lines, DrawKey::default())?;
-    Ok(plan.defs.into_owned())
+    Ok((plan.defs.into_owned(), plan.temperature))
 }
 
 pub(super) fn param_defs(args: &str) -> Result<Defs> {
@@ -6604,10 +6618,7 @@ impl Selection<'_> {
             self.spectre_temp_alias = false;
         }
         if let Some(expr) = incoming.defs.get("temper") {
-            self.temperature.declared = Some(expr.clone());
-            // Save the declaration for a later direct reference without
-            // replacing the active card's value in subsequent guards.
-            if self.temperature.card_binds_temper {
+            if !self.temperature.declare_temper(expr) {
                 incoming.retain(|name| name != "temper");
             }
         }
@@ -13144,7 +13155,7 @@ impl<'a> Expansion<'a> {
                 .map_err(|e| located(line, e).into())
             },
         )?;
-        for card in cards {
+        for mut card in cards {
             // Return generated parts to native Spectre compilation, just like
             // explicit cards. PAT and L with IC or M still need this scope.
             if self.spectre_hierarchy.is_some()
@@ -13153,6 +13164,10 @@ impl<'a> Expansion<'a> {
             {
                 out.push(card.into_owned());
                 continue;
+            }
+            // Only normalize ambiguous SINE calls after scoped .func expansion.
+            if possible_sine_function(&card.text) {
+                normalize_sine_source(&mut card.to_mut().text);
             }
             let l = card.as_ref();
             let (cmd, args) = split(&l.text);
