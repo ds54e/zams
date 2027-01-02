@@ -456,9 +456,6 @@ impl Circuit {
         for n in [verification_size(base, fine), verification_count(base)] {
             let states = synthesize(&pump.harmonics, n);
             let delta = synthesize(&dx, n);
-            // Bound each row using only its coupled increments. Their
-            // peaks need not coincide with one another or with peak gain.
-            let peaks = AcPeaks::from_values(&delta, f64::abs);
             let mut scale = vec![0_f64; self.core.init.len()];
             let mut flow = Vec::with_capacity(n);
             let mut charge = Vec::with_capacity(n);
@@ -467,12 +464,23 @@ impl Circuit {
                     return Err(error("non-finite Hot-S phase state"));
                 }
                 let (g, c) = local.transient_jacobians(0., state)?;
-                flow.push(g.product(v));
-                charge.push(c.product(v));
+                let mut f = g.product(v);
+                let mut q = c.product(v);
+                // In an unforced row the device can balance the entire
+                // linear response. Keep that net linear current as a scale
+                // but remove it from the FFT since it cannot mix above K.
                 for (row, bound) in scale.iter_mut().enumerate() {
-                    let norm = |m: &Matrix| peaks.row_norm(m.row(row));
-                    *bound = bound.max(norm(&g) + omega * k as f64 * norm(&c));
+                    let linear_f = local.core.g.boundary_product(row, v);
+                    let linear_q = local.core.q.lin.boundary_product(row, v);
+                    f[row] -= linear_f;
+                    q[row] -= linear_q;
+                    let norm = |m: &Matrix| hot_row_bound(m.row(row), &dx);
+                    *bound = bound
+                        .max(linear_f.abs() + omega * k as f64 * linear_q.abs())
+                        .max(norm(&g) + omega * k as f64 * norm(&c));
                 }
+                flow.push(f);
+                charge.push(q);
             }
             // Outside K there is no applied drive or linear wave stamp.
             let residual = balance(&flow, &charge, n / 2, omega);
@@ -488,6 +496,19 @@ impl Circuit {
         }
         Ok(())
     }
+}
+
+// At a fixed pump phase, collapse the signed row for each perturbation
+// harmonic before taking its magnitude. Zero-current branches cancel even
+// when the gain and perturbation peaks occur at different phases. Bound
+// the DC offset plus the peak-to-peak swing (each AC bin has peak 2|z|).
+fn hot_row_bound(row: &[(usize, f64)], dx: &[Vec<Z>]) -> f64 {
+    let response = |band: &[Z]| {
+        row.iter()
+            .fold(Z::default(), |sum, &(j, gain)| sum + band[j] * gain)
+            .abs()
+    };
+    response(&dx[0]) + 4. * dx[1..].iter().map(|band| response(band)).sum::<f64>()
 }
 
 // Product between signed harmonics -K..K sees differences through 2K.

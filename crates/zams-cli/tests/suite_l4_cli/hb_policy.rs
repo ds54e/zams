@@ -235,13 +235,18 @@ B1 0 out I=0.008*v(in)+0.0008*v(in)*(v(in)-v(out))
         "0.0008*v(in)",
         "0.00064*v(in)*(16*pow(v(in),4)-20*v(in)*v(in)+5)",
     );
-    let err = refusal(&fifth, &[&args[..], &["1"]].concat(), 4);
-    assert!(
-        err.contains("harmonic order") && err.contains("harmonic 4"),
-        "{err}"
-    );
-    let csv = success(&fifth, &[&args[..], &["31"]].concat());
-    assert!((rows(&csv)[0][8] - 1.006430885).abs() < 1e-8, "{csv}");
+    // Gnull carries zero current even under perturbation. Its two large
+    // Jacobian entries must cancel before scaling the omitted sidebands.
+    let copy = with_card(&fifth, "Ecopy copy 0 out 0 1\nGnull out 0 out copy 2");
+    for deck in [&fifth, &copy] {
+        let err = refusal(deck, &[&args[..], &["1"]].concat(), 4);
+        assert!(
+            err.contains("harmonic order") && err.contains("harmonic 4"),
+            "{err}"
+        );
+        let csv = success(deck, &[&args[..], &["31"]].concat());
+        assert!((rows(&csv)[0][8] - 1.006430885).abs() < 1e-8, "{csv}");
+    }
 }
 
 #[test]

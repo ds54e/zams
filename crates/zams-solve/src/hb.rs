@@ -931,14 +931,10 @@ mod policy {
 
     impl AcPeaks {
         pub(super) fn new(bands: &[Vec<Z>]) -> Self {
-            Self::from_values(bands, Z::abs)
-        }
-
-        pub(super) fn from_values<T: Copy>(bands: &[Vec<T>], magnitude: impl Fn(T) -> f64) -> Self {
             let mut peaks = vec![0_f64; bands[0].len()];
             for band in bands {
                 for (peak, z) in peaks.iter_mut().zip(band) {
-                    *peak = peak.max(magnitude(*z));
+                    *peak = peak.max(z.abs());
                 }
             }
             Self(peaks)
@@ -2357,11 +2353,12 @@ impl DrivenSystem {
     // the independent verification mesh at the current operating point.
     fn check_nonlinear_inputs(&self, x: &[Vec<Z>], states: &[Vec<f64>]) -> Result<()> {
         let quiet = |j| self.quiet_terminal(x, j) || self.negligible_input(x, j);
-        let mut inputs = self.devices.nonlinear_inputs.iter().copied().filter(|&j| {
-            x[1..=self.system.drive.len()]
-                .iter()
-                .any(|band| band[j] != Z::default())
-        });
+        let mut inputs = self
+            .devices
+            .nonlinear_inputs
+            .iter()
+            .copied()
+            .filter(|&j| x[1..].iter().any(|band| band[j] != Z::default()));
         let fine_constant = inputs
             .clone()
             .find(|&j| states.iter().all(|s| s[j] == states[0][j]) && !quiet(j));

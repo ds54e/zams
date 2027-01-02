@@ -176,6 +176,48 @@ fn implied_zeros_propagate_back_through_open_branches_and_buffered_rails() -> Re
 }
 
 #[test]
+fn comparator_rejects_a_sub_ulp_second_harmonic_without_a_fundamental() -> Result<()> {
+    use crate::{AnalyticWaveform, CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+
+    struct Comparator([Node; 2]);
+    impl DeviceEval for Comparator {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn is_time_invariant(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            true
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            false
+        }
+        fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
+            s.f[1] = -f64::from(p.x[0] > 1.);
+            EvalFlags::default()
+        }
+    }
+
+    let mut b = CircuitBuilder::new();
+    let [input, out] = ["input", "out"].map(|name| b.node(name));
+    let tone = AnalyticWaveform::parse("sin", &[1., 1e-18, 1e6], 1e-6, 1e-6)?;
+    b.current(GROUND, input, Source::Analytic(tone));
+    b.resistor(input, GROUND, 1.);
+    b.resistor(out, GROUND, 1.);
+    b.device(Box::new(Comparator([input, out])));
+    let (driven, mut x) = b.build()?.driven_hb(1e6, 3, None)?;
+    // At K=3, 1 - 5e-19 cos(2 theta) crosses the threshold twice per
+    // half period, but every reconstructed sample rounds to 1.
+    assert_eq!(x[0][input.0].re, 1.);
+    x[2][input.0].re = -2.5e-19;
+    let states = synthesize(&x, verification_size(driven.system.n, true));
+    let err = driven.check_nonlinear_inputs(&x, &states).unwrap_err();
+    assert!(err.to_string().contains("retained AC rounds"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn quiet_terminal_rejects_remote_drives_waves_and_loads() -> Result<()> {
     let c = crate::parse_netlist(
         "Vin in 0 sin(0 1 1meg)
